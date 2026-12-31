@@ -145,7 +145,7 @@ async function run(fn) {
 const reload = () => run(async () => { await call('load'); home(); });
 
 function home() {
-  if (state.guest) return state.family ? detail(0) : guestForm();
+  if (state.guest) return state.family || state.events[0].cancelled ? detail(0) : guestForm();
   if (!state.family) return pickFamily(); // 選完家庭會再回到這裡，target 仍有效
   const i = state.events.findIndex(ev => ev.id === target);
   target = null; // 只在第一次打開時跳轉；活動過期或找不到就留在列表
@@ -183,13 +183,15 @@ async function joinGuest() {
 
 // 列表只放摘要（Gemini 設計）：整張卡片可點，進詳細頁看名單與報名
 function eventCard(ev, i) {
-  return `<div class="card ev" role="button" onclick="detail(${i})">
+  return `<div class="card ev${ev.cancelled ? ' past' : ''}" role="button" onclick="detail(${i})">
     <div class="ev-head"><h2>${esc(ev.title)}</h2><span class="ev-arrow">›</span></div>
     <div class="ev-meta">📅 ${fmtDate(ev.date)} ${esc(ev.time)}</div>
     ${ev.place ? `<div class="ev-meta">📍 ${esc(ev.place)}</div>` : ''}
-    <div class="ev-foot"><span class="ev-total">共 ${ev.total} 人</span>${mineTag(ev)}</div>
+    <div class="ev-foot">${ev.cancelled ? TAG_CANCELLED : `<span class="ev-total">共 ${ev.total} 人</span>${mineTag(ev)}`}</div>
   </div>`;
 }
+
+const TAG_CANCELLED = '<span class="tag-end">已取消</span>'; // 不放人數與「您：…」，免得以為照常舉辦（Gemini）
 
 function mineTag(ev) {
   const mine = ev.replies.find(r => r.family === state.family);
@@ -199,6 +201,7 @@ function mineTag(ev) {
 // 詳細頁：操作放上面，長輩不用往下滑；名單放下面
 function detail(i) {
   const ev = state.events[i];
+  if (ev.cancelled) return cancelledDetail(ev);
   const mine = ev.replies.find(r => r.family === state.family);
   const pick = (n, label, cls = '') => `<button class="${cls} ${mine && mine.count === n ? 'primary' : ''}" onclick="signup(${i}, ${n})">${label}</button>`;
   shareCard = [eventFlex({ ...ev, entries: ev.replies }, ev.id, '📢 邀請報名')]; // 分享給其他人：LINE 內外都用選擇傳送對象
@@ -217,8 +220,39 @@ function detail(i) {
     ${state.guest ? '<p class="muted">若稱呼輸入錯誤，請通知邀請您的親友協助處理。</p>'
       : liff.isApiAvailable('shareTargetPicker') ? '<button id="share" class="wide" onclick="share()">📤 分享此活動</button>'
       : '<p class="muted">此環境無法分享，請在 LINE 中開啟</p>'}
-    ${ev.canEdit ? `<button class="wide" onclick="createForm(${i})">✏️ 編輯活動內容</button>` : ''}`);
+    ${ev.canEdit ? `<button class="wide" onclick="createForm(${i})">✏️ 編輯活動內容</button>
+    <button class="link minor wide" onclick="cancelEvent(${i})">取消這場活動</button>` : ''}`);
 }
+
+// 已取消：唯讀；外部受邀者看不到名單（Gemini 設計）
+function cancelledDetail(ev) {
+  show(`${state.guest ? '' : '<button class="back" onclick="home()">〈 回活動列表</button>'}
+    <h1>${esc(ev.title)}</h1>
+    <p class="mine pending"><b>⚠️ 本場活動已取消${state.guest ? '' : '，已停止報名'}</b></p>
+    <div>📅 ${fmtDate(ev.date)} ${esc(ev.time)}</div>
+    ${ev.place ? `<div>📍 ${esc(ev.place)}</div>` : ''}
+    ${state.guest ? `<p class="muted" style="margin-top:16px">如有疑問，請直接詢問邀請您的親友。</p>
+    ${liff.isInClient() ? '<button class="primary wide" onclick="liff.closeWindow()">關閉視窗</button>' : ''}`
+      : `<div class="card" style="margin-top:16px"><p class="big">原報名紀錄（共 ${ev.total} 人）</p>${roster(ev, '沒有報名紀錄')}</div>
+    <button class="primary wide" onclick="home()">回活動列表</button>`}`);
+}
+
+// 取消後不能恢復，所以先確認；完成頁要讓建立者知道群組到底有沒有收到通知
+const cancelEvent = i => {
+  const ev = state.events[i];
+  if (!confirm(`確定要取消「${ev.title}」（${fmtDate(ev.date)}）嗎？\n取消後無法恢復，將停止報名並通知群組。`)) return;
+  run(async () => {
+    await call('cancel', { eventId: ev.id });
+    shareCard = [changeFlex(ev, '本場活動已取消，請勿前往', true)];
+    const pick = !inChat() && liff.isApiAvailable('shareTargetPicker');
+    const err = pick ? '' : await notify(shareCard);
+    show(`<p class="big">已取消「${esc(ev.title)}」</p><p class="muted">活動已停止報名，原報名紀錄仍會保留。</p>
+      ${pick ? `<p class="warn">⚠️ 還沒通知群組，請按下方按鈕選擇群組發送</p>
+      <button id="share" class="primary wide" onclick="share()">選擇群組發送取消通知</button>`
+        : err ? '<p class="warn">⚠️ 沒有通知到群組，請回到 LINE 群組自行告知大家。</p>' : '<p class="ok"><b>✅ 已在群組發送取消通知</b></p>'}
+      <button class="${pick ? '' : 'primary '}wide" onclick="home()">回活動列表</button>`);
+  });
+};
 
 // 歷史活動：唯讀（Gemini：白底＋「已結束」標籤、頁首提示、沒有任何報名按鈕）
 function pastList() {
@@ -228,7 +262,7 @@ function pastList() {
       <div class="ev-head"><h2>${esc(ev.title)}</h2><span class="ev-arrow">›</span></div>
       <div class="ev-meta">📅 ${fmtDate(ev.date)} ${esc(ev.time)}</div>
       ${ev.place ? `<div class="ev-meta">📍 ${esc(ev.place)}</div>` : ''}
-      <div class="ev-foot"><span class="ev-total">共 ${ev.total} 人</span><span class="tag-end">已結束</span></div>
+      <div class="ev-foot">${ev.cancelled ? TAG_CANCELLED : `<span class="ev-total">共 ${ev.total} 人</span><span class="tag-end">已結束</span>`}</div>
     </div>`).join('') : '<p class="card">還沒有已結束的聚會</p>'}`);
 }
 
@@ -236,11 +270,11 @@ function pastDetail(i) {
   const ev = state.past[i];
   show(`<button class="back" onclick="pastList()">〈 回以前的聚會</button>
     <h1>${esc(ev.title)}</h1>
-    <p class="notice">本場聚會已圓滿結束</p>
+    <p class="notice">${ev.cancelled ? '本場活動已取消' : '本場聚會已圓滿結束'}</p>
     <div>📅 ${fmtDate(ev.date)} ${esc(ev.time)}</div>
     ${ev.place ? `<div>📍 ${esc(ev.place)}</div>` : ''}
     <div class="card" style="margin-top:16px">
-      <p class="big">共 ${ev.total} 人參加</p>
+      <p class="big">${ev.cancelled ? `原報名紀錄（共 ${ev.total} 人）` : `共 ${ev.total} 人參加`}</p>
       ${roster(ev, '沒有報名紀錄')}
     </div>
     <button class="primary wide" onclick="pastList()">返回</button>`);
@@ -291,7 +325,7 @@ function dropForm() {
 }
 
 const drop = name => {
-  const lost = state.events.flatMap(ev => ev.replies.filter(r => r.family === name && r.count)
+  const lost = state.events.filter(ev => !ev.cancelled).flatMap(ev => ev.replies.filter(r => r.family === name && r.count)
     .map(r => `${fmtDate(ev.date)} ${ev.title} 的 ${r.count} 位`));
   if (confirm(`確定刪除「${name}」？` + (lost.length ? `\n會一併取消「${name}」報名的：\n${lost.join('\n')}` : '')))
     run(async () => { await call('drop', { family: name }); pickFamily(); });
@@ -494,26 +528,27 @@ const save = i => {
   });
 };
 
-// 活動異動卡片（Gemini 設計）：橘色標籤＋變更內容，按鈕直達該活動
-function changeFlex(ev, changes) {
+// 活動異動卡片（Gemini 設計）：橘色標籤＋變更內容，按鈕直達該活動。cancel：取消通知，不放按鈕，免得以為還要點進去確認
+function changeFlex(ev, changes, cancel) {
   const row = (k, v, bold) => ({ type: 'box', layout: 'baseline', spacing: 'sm', contents: [
-    { type: 'text', text: k, color: '#6b7280', size: 'sm', flex: 1 },
+    { type: 'text', text: k, color: '#6b7280', size: 'sm', flex: cancel ? 2 : 1 },
     { type: 'text', text: v, wrap: true, color: '#111827', size: 'md', flex: 4, ...(bold && { weight: 'bold' }) }] });
-  return { type: 'flex', altText: `⚠️ 活動異動通知：${ev.title}`, contents: { type: 'bubble', size: 'mega',
+  return { type: 'flex', altText: `⚠️ 活動${cancel ? '取消' : '異動'}通知：${ev.title}`, contents: { type: 'bubble', size: 'mega',
     header: { type: 'box', layout: 'horizontal', paddingBottom: 'none', contents: [
       { type: 'box', layout: 'horizontal', flex: 0, backgroundColor: '#e65100', paddingAll: 'xs', paddingStart: 'md',
-        paddingEnd: 'md', cornerRadius: 'md', contents: [{ type: 'text', text: '⚠️ 活動異動', color: '#ffffff', size: 'sm', weight: 'bold' }] }] },
+        paddingEnd: 'md', cornerRadius: 'md', contents: [{ type: 'text', text: cancel ? '⚠️ 活動取消' : '⚠️ 活動異動', color: '#ffffff', size: 'sm', weight: 'bold' }] }] },
     body: { type: 'box', layout: 'vertical', contents: [
       { type: 'text', text: ev.title, weight: 'bold', size: 'xl', wrap: true, color: '#1f2937' },
       { type: 'box', layout: 'vertical', backgroundColor: '#fffbeb', paddingAll: 'md', cornerRadius: 'md', margin: 'md',
         borderColor: '#fde68a', borderWidth: 'semi-bold', contents: [
-          { type: 'text', text: '異動內容', size: 'xs', color: '#b45309', weight: 'bold' },
+          ...(cancel ? [] : [{ type: 'text', text: '異動內容', size: 'xs', color: '#b45309', weight: 'bold' }]),
           { type: 'text', text: changes, size: 'md', color: '#9a3412', wrap: true, weight: 'bold' }] },
       { type: 'separator', margin: 'lg' },
       { type: 'box', layout: 'vertical', margin: 'lg', spacing: 'sm', contents: [
-        row('時間', `${fmtDate(ev.date)} ${ev.time}`.trim(), true), row('地點', ev.place || '地點待定')] }] },
-    footer: { type: 'box', layout: 'vertical', contents: [{ type: 'button', style: 'primary', color: '#087f3c', height: 'md',
-      action: { type: 'uri', label: '確認是否出席', uri: link(ev.id) } }] } } };
+        row(cancel ? '原訂時間' : '時間', `${fmtDate(ev.date)} ${ev.time}`.trim(), true),
+        ...(cancel && !ev.place ? [] : [row(cancel ? '原訂地點' : '地點', ev.place || '地點待定')])] }] },
+    ...(!cancel && { footer: { type: 'box', layout: 'vertical', contents: [{ type: 'button', style: 'primary', color: '#087f3c', height: 'md',
+      action: { type: 'uri', label: '確認是否出席', uri: link(ev.id) } }] } }) } };
 }
 </script>
 </body>

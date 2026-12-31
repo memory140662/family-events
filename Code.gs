@@ -5,7 +5,7 @@ const TABLES = {
   groups: ['groupId', 'name', 'sheetId', 'joinedAt'], // sheetId：舊版「各用戶試算表」留下的欄位，已不使用，保留以相容既有試算表
   families: ['groupId', 'name'],
   members: ['groupId', 'userId', 'family'],
-  events: ['id', 'groupId', 'title', 'date', 'time', 'place', 'createdBy', 'createdAt'],
+  events: ['id', 'groupId', 'title', 'date', 'time', 'place', 'createdBy', 'createdAt', 'cancelledAt'], // cancelledAt 空白＝未取消
   signups: ['eventId', 'family', 'count', 'userId', 'updatedAt'],
 };
 
@@ -59,7 +59,7 @@ function chatEvent(g, userId, body) {
     CHAT_EXAMPLE + '\n\n或點這裡用網頁新增：\n' + link(g);
   if (p.entries.length > MAX_ENTRIES) return TOO_MANY;
   return locked(() => { // 查重與建立在同一個鎖裡，同時貼兩次也只會建一場
-    const dup = rows('events').find(r => r.groupId === g && r.title === p.title && r.date === p.date);
+    const dup = rows('events').find(r => r.groupId === g && r.title === p.title && r.date === p.date && !r.cancelledAt); // 取消的可以重辦
     if (dup) { // 重複貼同一則：不重複建，卡片顯示這場「實際」的報名，而不是這次貼的名單
       const actual = rows('signups').filter(r => r.eventId === dup.id).map(r => ({ family: r.family, count: Number(r.count) }));
       return eventCard(g, dup, actual, [], '📢 此活動已建立');
@@ -197,6 +197,7 @@ function guest(b, now) {
   };
   find();
   if (b.action === 'join') locked(() => {
+    if (find().cancelledAt) throw new Error(CANCELLED);
     if (mine()) throw new Error('您已經有稱呼了');
     const name = String(b.family || '').trim().slice(0, 10);
     if (rows('families').some(r => r.groupId === b.g && r.name === name)) throw fail('taken', '這個稱呼已經有人使用了，請換一個（例如加上姓氏，如「王小美」）。');
@@ -207,7 +208,8 @@ function guest(b, now) {
     write({ action: 'signup', g: b.g, userId: b.userId, eventId: b.e, count: b.count });
   });
   else if (b.action !== 'load') throw fail('members', '只有群組成員可以這樣做');
-  const events = summarize([find()], rows('signups'), [], now, null);
+  const ev = find();
+  const events = summarize([ev], ev.cancelledAt ? [] : rows('signups'), [], now, null); // 已取消就不給名單
   return { guest: true, groupName: '', families: [], family: mine(), unclaimed: [], events: events, past: [] };
 }
 
@@ -237,7 +239,7 @@ function write(b) {
     const hit = rows('families').find(r => r.groupId === b.g && r.name === name);
     if (!hit) throw new Error('找不到「' + name + '」');
     if (rows('members').some(r => r.groupId === b.g && r.family === name)) throw new Error('「' + name + '」有人在用，不能刪除');
-    const open = rows('events').filter(r => r.groupId === b.g && !ended(r, taipei)).map(r => r.id); // 已結束的報名留作紀錄
+    const open = rows('events').filter(r => r.groupId === b.g && !r.cancelledAt && !ended(r, taipei)).map(r => r.id); // 已結束、已取消的報名留作紀錄
     rows('signups').filter(r => open.includes(r.eventId) && r.family === name).reverse().forEach(r => del('signups', r._row)); // 由下往上刪，列號才不會位移
     del('families', hit._row);
   } else if (b.action === 'create') {
@@ -258,15 +260,24 @@ function write(b) {
     const ev = rows('events').find(r => r.id === b.eventId && r.groupId === b.g);
     if (!ev) throw new Error('找不到這個活動');
     if (ev.createdBy !== b.userId) throw new Error('只有建立活動的人可以編輯');
+    if (ev.cancelledAt) throw new Error(CANCELLED);
     if (ended(ev, taipei)) throw new Error(ENDED);
     if (b.date < taipei.slice(0, 10)) throw new Error('日期不能早於今天');
     upsert('events', ['id'], Object.assign(ev, eventFields(b)));
+  } else if (b.action === 'cancel') { // 只標記、不刪除，報名紀錄留著；不提供恢復，重辦就新增活動
+    const ev = rows('events').find(r => r.id === b.eventId && r.groupId === b.g);
+    if (!ev) throw new Error('找不到這個活動');
+    if (ev.createdBy !== b.userId) throw new Error('只有建立活動的人可以取消');
+    if (ev.cancelledAt) return;
+    if (ended(ev, taipei)) throw new Error(ENDED);
+    upsert('events', ['id'], Object.assign(ev, { cancelledAt: now }));
   } else if (b.action === 'signup') {
     const me = rows('members').find(r => r.groupId === b.g && r.userId === b.userId);
     const count = Number(b.count);
     if (!me) throw new Error('請先選擇您的稱呼');
     const ev = rows('events').find(r => r.id === b.eventId && r.groupId === b.g);
     if (!ev) throw new Error('找不到這個活動');
+    if (ev.cancelledAt) throw new Error(CANCELLED);
     if (ended(ev, taipei)) throw new Error(ENDED);
     if (!(Number.isInteger(count) && count >= 0 && count <= MAX)) throw new Error('人數不正確');
     upsert('signups', ['eventId', 'family'], { eventId: b.eventId, family: me.family, count: count, userId: b.userId, updatedAt: now });
@@ -335,14 +346,17 @@ function ended(e, now) {
   return now >= end;
 }
 const ENDED = '這場聚會已經結束囉！下次再一起參加';
+const CANCELLED = '這場活動已經取消了';
 
-// 統計：還沒結束的活動依日期時間排序；past 為已結束的最近 20 場（新到舊）。count 0 代表「不去」，不算尚未回覆
+// 統計：還沒結束的活動依日期時間排序，已取消的排後面；past 為已結束的最近 20 場（新到舊）。count 0 代表「不去」，不算尚未回覆
 function summarize(events, signups, families, now, userId, past) {
-  const list = events.filter(e => ended(e, now) === !!past).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+  const list = events.filter(e => ended(e, now) === !!past).sort((a, b) =>
+    (past ? 0 : !!a.cancelledAt - !!b.cancelledAt) || (a.date + a.time).localeCompare(b.date + b.time));
   return (past ? list.reverse().slice(0, 20) : list).map(e => {
       const replies = signups.filter(s => s.eventId === e.id).map(s => ({ family: s.family, count: Number(s.count) }));
       return { id: e.id, title: e.title, date: e.date, time: e.time, place: e.place, replies: replies,
-               canEdit: e.createdBy === userId, // 只回布林，不把建立者的 userId 傳給其他人
+               cancelled: !!e.cancelledAt,
+               canEdit: e.createdBy === userId && !e.cancelledAt, // 只回布林，不把建立者的 userId 傳給其他人
                total: replies.reduce((n, r) => n + r.count, 0),
                pending: past ? [] : families.filter(f => !replies.some(r => r.family === f)) }; // 成員會變，已結束的無法還原當時誰沒回
     });
@@ -366,6 +380,8 @@ let cache = {};
 function rows(name) {
   if (!cache[name]) {
     const [head, ...data] = table(name).getDataRange().getDisplayValues();
+    const missing = TABLES[name].slice(head.length); // 後來才加的欄位：既有試算表自動補上標題，舊資料視為空白
+    if (missing.length) table(name).getRange(1, head.length + 1, 1, missing.length).setValues([missing]);
     cache[name] = data.map((r, i) => {
       const o = { _row: i + 2 };
       head.forEach((h, j) => { o[h] = cell(r[j], h); });

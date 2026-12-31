@@ -18,7 +18,7 @@ const fakeSheet = () => {
       getValues: () => data.map(r => r.map(x => x && x.disp ? x.v : x)),
       getDisplayValues: () => (reads++, data).map(r => r.map(x => x && x.disp ? x.disp : String(x))),
     }),
-    getRange: row => ({ setNumberFormat() { return this; }, setValues: vs => vs.forEach((v, i) => { data[row - 1 + i] = v.map(typed); }) }),
+    getRange: (row, col) => ({ setNumberFormat() { return this; }, setValues: vs => vs.forEach((v, i) => { const line = data[row - 1 + i] ??= []; v.forEach((x, j) => { line[col - 1 + j] = typed(x); }); }) }),
     deleteRow: row => data.splice(row - 1, 1),
   };
 };
@@ -396,5 +396,48 @@ lineDown = false; assert.equal(call('媽', 'load', {}, 'GI').family, '江');
 // 已結束的活動，外人不能再看
 const nowWas = clock; clock = '2027-05-01T23:00'; ask('load'); clock = '2027-05-02T00:00';
 assert.equal(ask('load').code, 'gone'); clock = nowWas;
+
+// 取消活動：建立者才能取消；取消後大家看得到已取消、不能再報名，報名紀錄留著
+lineGroupName = '取消';
+hook([{ type: 'join', source: inGroup('GC'), replyToken: 'r' }]);
+const gc = (u, a, d = {}) => call(u, a, d, 'GC');
+gc('主', 'join', { family: '甲' }); gc('客', 'join', { family: '乙' });
+const early = gc('主', 'create', { title: '早', date: '2027-06-01', entries: [{ family: '甲', count: 3 }, { family: '路人', count: 2 }] }).created;
+const late = gc('主', 'create', { title: '晚', date: '2027-06-02' }).created;
+// 正式試算表沒有 cancelledAt 這一欄：要自動補上，舊活動都算未取消
+const legacy = sheets.events.getDataRange().getValues().map(r => r.slice(0, 8));
+sheets.events = fakeSheet(); legacy.forEach(r => sheets.events.appendRow(r));
+assert.deepEqual(gc('主', 'load').events.map(e => e.cancelled), [false, false]);
+assert.equal(sheets.events.getDataRange().getValues()[0][8], 'cancelledAt');
+
+was = snap();
+assert.match(gc('客', 'cancel', { eventId: early }).error, /只有建立/);
+assert.match(call('主', 'cancel', { eventId: early }, 'G1').error, /找不到/, '不能跨群組取消');
+assert.equal(snap(), was);
+let k = gc('主', 'cancel', { eventId: early });
+assert.deepEqual(k.events.map(e => [e.title, e.cancelled, e.canEdit]), [['晚', false, true], ['早', true, false]], '已取消的排後面，不再能編輯');
+assert.equal(k.events[1].total, 5, '報名紀錄保留');
+was = snap();
+assert.match(gc('客', 'signup', { eventId: early, count: 1 }).error, /取消/, '取消前就開著網頁的人也不能報');
+assert.match(gc('主', 'edit', { eventId: early, title: 'x', date: '2027-06-01' }).error, /取消/);
+assert.ok(!gc('主', 'cancel', { eventId: early }).error, '重複按不報錯');
+assert.equal(snap(), was, '也不改取消時間');
+gc('主', 'drop', { family: '路人' });
+assert.equal(gc('主', 'load').events[1].total, 5, '整理稱呼不動已取消活動的紀錄');
+// 外部人士：看得到已取消，但看不到名單，也不能再取稱呼
+outsiders.add('GC外');
+k = gc('外', 'load', { e: early });
+assert.deepEqual([k.events[0].title, k.events[0].cancelled, k.events[0].replies, k.events[0].total], ['早', true, [], 0]);
+assert.match(gc('外', 'join', { e: early, family: '外人' }).error, /取消/);
+assert.ok(gc('外', 'cancel', { e: late, eventId: late }).error, '外部人士不能取消');
+// 取消後可用同名同日重辦；未取消的仍擋重複
+const again = () => { say('#新活動\n早\n6/1', inGroup('GC', '主')); return gc('主', 'load').events.filter(e => e.title === '早').length; };
+assert.deepEqual([again(), again()], [2, 2]);
+// 已結束的不能取消；歷史仍標示已取消
+clock = '2027-06-03T00:00';
+assert.match(gc('主', 'cancel', { eventId: late }).error, /結束/);
+assert.ok(!gc('主', 'cancel', { eventId: early }).error, '早就取消的，過了時間再按也不報錯');
+assert.equal(gc('外', 'load', { e: early }).code, 'gone', '時間過了，外部人士就不能再看');
+assert.deepEqual(gc('主', 'load').past.map(e => [e.title, e.cancelled]).sort(), [['早', false], ['早', true], ['晚', false]].sort());
 
 console.log('全部通過 ✅');
