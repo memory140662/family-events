@@ -45,7 +45,7 @@
   label { display: block; font-weight: bold; }
   .warn { color: #b45309; font-weight: bold; }
   input, textarea { font: inherit; width: 100%; min-height: 56px; padding: 0 12px; margin: 4px 0 16px; border: 2px solid #bbb; border-radius: 12px; background: #fff; }
-  textarea { padding: 8px 12px; }
+  textarea { padding: 8px 12px; line-height: 1.4; resize: none; } /* 行高：Gemini 設計 */
   /* 選中「不克參加」改深灰實心：未選已是白底綠框，也不跟「建立活動」的實心綠混淆（Gemini） */
   .btn-decline.primary { background: #4b5563; color: #fff; border-color: #4b5563; font-weight: bold; }
   /* 活動列表卡片（Gemini 設計）：標題 → 時間 → 地點 → 共幾人／您的狀態 */
@@ -322,7 +322,7 @@ function createForm(i) {
     <label for="t" style="margin-top:16px">活動名稱</label><input id="t" placeholder="例如：11月慶生餐會" maxlength="30" value="${val('title')}">
     <label for="d">日期</label><input id="d" type="date" min="${today}" value="${val('date')}">
     <label for="h">時間</label>${timeInput(val('time'))}
-    <label for="p">地點</label><input id="p" placeholder="例如：龍潭蔣府宴" maxlength="50" value="${val('place')}">
+    <label for="p">地點</label><textarea id="p" rows="2" placeholder="例如：龍潭蔣府宴" maxlength="50">${val('place')}</textarea>
     <div id="list"></div>
     ${ev ? '' : `<p class="big">「${esc(state.family)}」參加人數？</p>
     <div id="mine">${counts(0, n => `<button data-n="${n}" onclick="pickMine(${n})">${n}</button>`)}
@@ -402,7 +402,7 @@ function eventFlex(d, id, head = '📢 新活動') {
 
 function formData() {
   const v = id => document.getElementById(id).value.trim();
-  const data = { title: v('t'), date: v('d'), time: v('h') && v('h') + ':' + v('m'), place: v('p') };
+  const data = { title: v('t'), date: v('d'), time: v('h') && v('h') + ':' + v('m'), place: v('p').replace(/\s*\n\s*/g, ' ') }; // 地點是一行資料，換行換成空格
   if (!data.title || !data.date) return alert('請填寫活動名稱與日期');
   return data;
 }
