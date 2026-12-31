@@ -23,6 +23,15 @@
   .big { font-size: 28px; font-weight: bold; }
   .ok { color: #06a648; }
   .link { background: none; color: #333; text-decoration: underline; min-height: 52px; font-weight: bold; }
+  /* 確認視窗（Gemini 設計）：內容太長只捲中間，按鈕一直看得到；.danger＝做了不能恢復 */
+  dialog { width: calc(100% - 32px); max-width: 400px; padding: 0; border: 0; border-radius: 16px; background: #fff; color: #222; box-shadow: 0 8px 24px #0004; }
+  dialog::backdrop { background: #0009; }
+  .dlg-box { display: flex; flex-direction: column; max-height: 85vh; padding: 20px; }
+  .dlg-box h2 { margin: 0; }
+  .dlg-box button { flex: none; }
+  .dlg-body { overflow-y: auto; min-height: 0; margin: 4px 0 8px; }
+  .dlg-list { background: #f3f4f6; border-radius: 8px; padding: 8px 12px; margin: 8px 0 0; }
+  .danger { background: #b45309; color: #fff; font-weight: bold; }
   .link.minor { font-size: 18px; color: #4b5563; font-weight: normal; }
   /* 回覆狀態三色（Gemini）：已報名綠、不去灰、尚未回覆橘，對比都在 6:1 以上 */
   .mine { padding: 8px 12px; border-radius: 8px; }
@@ -78,6 +87,25 @@ const _0x3c = _0x1f('==wYlhXZvMmSsNEexQDVXVVSNt0T3tmdFFWcrFzX3dWZWNVTRljb1gVckxW
 
 const app = document.getElementById('app');
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+// 取代內建 confirm（標題固定是網址、按鈕只能是「取消／確定」）。title、body 是 HTML，使用者輸入要先 esc
+// 只有按下確認鈕才回傳 true；點外面、Esc、返回都算不做。太舊的手機沒有 <dialog>，退回內建視窗
+function ask(title, body, yes, no, danger) {
+  const dlg = document.createElement('dialog');
+  dlg.innerHTML = `<form method="dialog" class="dlg-box">${title && `<h2 id="dlg-t">${title}</h2>`}<div class="dlg-body" id="dlg-b">${body}</div>
+    <button value="yes" class="wide ${danger ? 'danger' : 'primary'}">${yes}</button>${no ? `<button value="" class="wide" autofocus>${no}</button>` : ''}</form>`;
+  if (!dlg.showModal) {
+    const text = [...dlg.querySelectorAll('h2, .dlg-body')].map(e => e.textContent).join('\n');
+    return Promise.resolve(no ? confirm(text) : alert(text));
+  }
+  dlg.setAttribute('aria-labelledby', title ? 'dlg-t' : 'dlg-b');
+  dlg.onclick = e => { if (e.target === dlg) dlg.close(); };
+  document.body.append(dlg);
+  return new Promise(done => {
+    dlg.onclose = () => { dlg.remove(); done(dlg.returnValue === 'yes'); };
+    dlg.showModal();
+  });
+}
+const tell = msg => ask('', esc(msg), '我知道了');
 const show = html => { app.innerHTML = html; scrollTo(0, 0); };
 let g, state, entries = [], linkEvent, target; // target：連結指定的活動（?e=），打開後直接進該活動
 
@@ -238,9 +266,9 @@ function cancelledDetail(ev) {
 }
 
 // 取消後不能恢復，所以先確認；完成頁要讓建立者知道群組到底有沒有收到通知
-const cancelEvent = i => {
+const cancelEvent = async i => {
   const ev = state.events[i];
-  if (!confirm(`確定要取消「${ev.title}」（${fmtDate(ev.date)}）嗎？\n取消後無法恢復，將停止報名並通知群組。`)) return;
+  if (!await ask('要取消這場活動嗎？', `「${esc(ev.title)}」（${fmtDate(ev.date)}）<br>取消後無法恢復，將停止報名並通知群組。`, '確定取消活動', '保留活動', true)) return;
   run(async () => {
     await call('cancel', { eventId: ev.id });
     shareCard = [changeFlex(ev, '本場活動已取消，請勿前往', true)];
@@ -324,10 +352,11 @@ function dropForm() {
     : `<p class="big">目前沒有打錯或閒置的稱呼喔！</p><button class="primary wide" onclick="pickFamily()">返回</button>`);
 }
 
-const drop = name => {
+const drop = async name => {
   const lost = state.events.filter(ev => !ev.cancelled).flatMap(ev => ev.replies.filter(r => r.family === name && r.count)
     .map(r => `${fmtDate(ev.date)} ${ev.title} 的 ${r.count} 位`));
-  if (confirm(`確定刪除「${name}」？` + (lost.length ? `\n會一併取消「${name}」報名的：\n${lost.join('\n')}` : '')))
+  if (await ask(`要刪除「${esc(name)}」嗎？`, lost.length ? `以下報名紀錄會一併取消，且無法恢復：<div class="dlg-list">${lost.map(esc).join('<br>')}</div>` : '刪除後無法恢復。',
+    '確定刪除', '保留稱呼', true))
     run(async () => { await call('drop', { family: name }); pickFamily(); });
 };
 
@@ -342,10 +371,10 @@ function renameForm() {
     <button class="wide" onclick="pickFamily()">取消</button>`);
 }
 
-const rename = () => {
+const rename = async () => {
   const name = document.getElementById('nn').value.trim();
-  if (!name) return alert('請輸入稱呼');
-  if (confirm(`確定將「${state.family}」改為「${name}」？`)) run(async () => { await call('rename', { family: name }); home(); });
+  if (!name) return tell('請輸入稱呼');
+  if (await ask('要修改稱呼嗎？', `將把「${esc(state.family)}」改為「${esc(name)}」。`, '確定修改', '先不改')) run(async () => { await call('rename', { family: name }); home(); });
 };
 
 const link = e => `https://liff.line.me/${_0x2a}?g=${g}` + (e ? `&e=${e}` : '');
@@ -388,7 +417,7 @@ async function share() {
   const btn = document.getElementById('share');
   try {
     if (await liff.shareTargetPicker(shareCard)) { btn.disabled = true; btn.textContent = '✅ 已發送'; }
-  } catch (e) { alert('發送失敗：' + (e.message || e)); }
+  } catch (e) { tell('發送失敗：' + (e.message || e)); }
 }
 
 // 新增與編輯共用同一張表單；編輯時帶入原值、不顯示接龍匯入
@@ -486,7 +515,7 @@ function eventFlex(d, id, head = '📢 新活動') {
 function formData() {
   const v = id => document.getElementById(id).value.trim();
   const data = { title: v('t'), date: v('d'), time: v('h') && v('h') + ':' + v('m'), place: v('p').replace(/\s*\n\s*/g, ' ') }; // 地點是一行資料，換行換成空格
-  if (!data.title || !data.date) return alert('請填寫活動名稱與日期');
+  if (!data.title || !data.date) { tell('請填寫活動名稱與日期'); return; }
   return data;
 }
 
@@ -514,9 +543,9 @@ const create = () => {
 };
 
 // 只有日期／時間／地點變了才通知群組；只改名稱（例如加「（取消）」）不發
-const save = i => {
+const save = async i => {
   const old = state.events[i], data = formData();
-  if (!data || !confirm('確定儲存修改？')) return;
+  if (!data || !await ask('要儲存修改嗎？', `確定儲存「${esc(data.title)}」的修改內容嗎？`, '確定儲存', '繼續編輯')) return;
   const changes = [['日期', fmtDate(old.date), fmtDate(data.date)], ['時間', old.time || '未定', data.time || '未定'],
                    ['地點', old.place || '未定', data.place || '未定']]
     .filter(([, a, b]) => a !== b).map(([k, a, b]) => `${k}：${a} → ${b}`);
