@@ -79,7 +79,7 @@ const _0x3c = _0x1f('==wYlhXZvMmSsNEexQDVXVVSNt0T3tmdFFWcrFzX3dWZWNVTRljb1gVckxW
 const app = document.getElementById('app');
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const show = html => { app.innerHTML = html; scrollTo(0, 0); };
-let g, me, state, entries = [], target; // target：連結指定的活動（?e=），打開後直接進該活動
+let g, me, state, entries = [], linkEvent, target; // target：連結指定的活動（?e=），打開後直接進該活動
 
 main();
 
@@ -88,11 +88,11 @@ async function main() {
     await liff.init({ liffId: _0x2a }); // init 之後網址上的 ?g= 才會還原
     if (!liff.isLoggedIn()) return liff.login({ redirectUri: location.href });
     const q = new URLSearchParams(location.search);
-    g = q.get('g'); target = q.get('e');
+    g = q.get('g'); target = linkEvent = q.get('e');
     me = await liff.getProfile();
     await call('load');
     home();
-    post('syncName').then(r => { // 背景同步群組名稱（LINE 改名不會通知 Bot），不拖慢載入；列表標題還是舊名就順手換掉
+    if (!state.guest) post('syncName').then(r => { // 背景同步群組名稱（LINE 改名不會通知 Bot），不拖慢載入；列表標題還是舊名就順手換掉
       const h = document.querySelector('h1');
       if (h && h.textContent === state.groupName) h.textContent = r.groupName;
       state.groupName = r.groupName;
@@ -102,12 +102,32 @@ async function main() {
       <p>這個群組還沒開啟功能喔！請先在 LINE 群組傳送「<b>#報名</b>」即可啟用。</p>
       <button class="primary wide" onclick="liff.closeWindow()">關閉視窗</button>
       <button class="wide" onclick="location.reload()">已傳送 #報名，再試一次</button>`);
+    if (blocked(e)) return;
     show(`<p>發生錯誤：${esc(e.message)}</p><button class="primary wide" onclick="location.reload()">重新整理</button>`);
   }
 }
 
+// 身分或連結有問題時的專用畫面（Gemini 設計）；不是這類錯誤就回傳 false
+function blocked(e) {
+  const close = '<button class="primary wide" onclick="liff.closeWindow()">關閉視窗</button>';
+  const html = {
+    members: `<h1>請從活動卡片進入</h1><p>這個連結僅供群組成員查看所有活動。</p>
+      <p class="muted">如果您受邀參加聚會，請點選親友分享給您的「活動卡片」即可報名。</p>
+      <p class="muted">若您是群組成員卻看到此畫面，請改用手機 LINE 從群組內重新開啟。</p>${close}`,
+    gone: `<h1>找不到這場活動</h1><p class="notice">這場活動可能已經結束，或連結已失效。</p>
+      <p class="muted">如有疑問，請直接詢問邀請您的親友。</p>${close}`,
+    retry: `<h1>⚠️ 暫時無法確認身分</h1><p>目前與 LINE 連線不順，請稍候再試一次。</p>
+      <button class="primary wide" onclick="location.reload()">再試一次</button>`,
+    login: liff.isInClient() ? `<h1>⚠️ 頁面已逾時</h1><p>您停留在此頁面的時間較長，請關閉後從 LINE 聊天室重新點開連結。</p>${close}`
+      : '<h1>⚠️ 頁面已逾時</h1><p>請重新登入後再繼續。</p><button class="primary wide" onclick="liff.logout(); liff.login({ redirectUri: location.href })">重新登入</button>',
+  }[e.code];
+  if (html) show(html);
+  return !!html;
+}
+
 async function post(action, data = {}) {
-  const res = await (await fetch(_0x3c, { method: 'POST', body: JSON.stringify({ action, g, userId: me.userId, ...data }) })).json();
+  // userId 只給還沒更新的後端用，新後端只看 token；後端部署完成後可移除
+  const res = await (await fetch(_0x3c, { method: 'POST', body: JSON.stringify({ action, g, e: linkEvent, token: liff.getAccessToken(), userId: me.userId, ...data }) })).json();
   if (res.error) throw Object.assign(new Error(res.error), { code: res.code });
   return res;
 }
@@ -120,12 +140,14 @@ async function call(action, data = {}) {
 // 包一層：寫入失敗時顯示錯誤，並讓使用者回到首頁重試
 async function run(fn) {
   try { await fn(); } catch (e) {
+    if (blocked(e)) return;
     show(`<p>${esc(e.message)}</p><button class="primary wide" onclick="reload()">回首頁</button>`);
   }
 }
 const reload = () => run(async () => { await call('load'); home(); });
 
 function home() {
+  if (state.guest) return state.family ? detail(0) : guestForm();
   if (!state.family) return pickFamily(); // 選完家庭會再回到這裡，target 仍有效
   const i = state.events.findIndex(ev => ev.id === target);
   target = null; // 只在第一次打開時跳轉；活動過期或找不到就留在列表
@@ -135,6 +157,30 @@ function home() {
     <button class="primary wide" onclick="createForm()">＋ 新增活動</button>
     <button class="link" onclick="pastList()">以前辦過的聚會</button>
     <p class="muted">目前是<b>「${esc(state.family)}」</b> <button class="link" onclick="pickFamily()">不是？更換</button></p>`);
+}
+
+// 收到分享、不在群組的人：先看到是哪一場，再輸入自己的稱呼（Gemini 設計）
+function guestForm() {
+  const ev = state.events[0];
+  show(`<div class="card"><h2>${esc(ev.title)}</h2><div>📅 ${fmtDate(ev.date)} ${esc(ev.time)}</div>
+      ${ev.place ? `<div>📍 ${esc(ev.place)}</div>` : ''}</div>
+    <h1>請問怎麼稱呼您？</h1>
+    <label for="fam">請輸入您的稱呼，讓大家知道是誰報名</label>
+    <input id="fam" maxlength="10" placeholder="例如：小美、王阿姨">
+    <div id="err" role="alert"></div>
+    <button id="next" class="primary wide" onclick="joinGuest()">下一步，開始報名</button>`);
+}
+
+// 稱呼重複時留在原頁、保留已輸入的字
+async function joinGuest() {
+  const btn = document.getElementById('next'), family = document.getElementById('fam').value.trim();
+  const warn = t => { document.getElementById('err').innerHTML = `<p class="warn">⚠️ ${esc(t)}</p>`; };
+  if (!family) return warn('請先輸入您的稱呼。');
+  btn.disabled = true;
+  try { state = await post('join', { family }); home(); } catch (e) {
+    if (blocked(e)) return;
+    warn(e.message); btn.disabled = false;
+  }
 }
 
 // 列表只放摘要（Gemini 設計）：整張卡片可點，進詳細頁看名單與報名
@@ -158,7 +204,7 @@ function detail(i) {
   const mine = ev.replies.find(r => r.family === state.family);
   const pick = (n, label, cls = '') => `<button class="${cls} ${mine && mine.count === n ? 'primary' : ''}" onclick="signup(${i}, ${n})">${label}</button>`;
   shareCard = [eventFlex({ ...ev, entries: ev.replies }, ev.id, '📢 邀請報名')]; // 分享給其他人：LINE 內外都用選擇傳送對象
-  show(`<button class="back" onclick="home()">〈 回活動列表</button>
+  show(`${state.guest ? '' : '<button class="back" onclick="home()">〈 回活動列表</button>'}
     <h1>${esc(ev.title)}</h1>
     <div>📅 ${fmtDate(ev.date)} ${esc(ev.time)}</div>
     ${ev.place ? `<div>📍 ${esc(ev.place)}</div>` : ''}
@@ -170,7 +216,8 @@ function detail(i) {
       <p class="big">目前共 ${ev.total} 人參加</p>
       ${roster(ev, '還沒有人回覆')}
     </div>
-    ${liff.isApiAvailable('shareTargetPicker') ? '<button id="share" class="wide" onclick="share()">📤 分享此活動</button>'
+    ${state.guest ? '<p class="muted">若稱呼輸入錯誤，請通知邀請您的親友協助處理。</p>'
+      : liff.isApiAvailable('shareTargetPicker') ? '<button id="share" class="wide" onclick="share()">📤 分享此活動</button>'
       : '<p class="muted">此環境無法分享，請在 LINE 中開啟</p>'}
     ${ev.canEdit ? `<button class="wide" onclick="createForm(${i})">✏️ 編輯活動內容</button>` : ''}`);
 }
@@ -286,6 +333,10 @@ const signup = (i, n) => run(async () => {
   const same = ev.replies.some(r => r.family === state.family && r.count === n); // 人數沒變就不再發群組訊息
   await call('signup', { eventId: id, count: n });
   const total = state.events.find(e => e.id === id).total;
+  if (state.guest) return show(`<p class="big ok">✅ 報名完成</p><p class="big">「${esc(state.family)}」：${n ? `${n} 位` : '不去'}</p>
+    <p>「${esc(title)}」目前共 ${total} 位</p><p class="muted">您的回覆已登記在活動名單中。</p>
+    ${liff.isInClient() ? '<button class="primary wide" onclick="liff.closeWindow()">關閉視窗</button>' : ''}
+    <button class="${liff.isInClient() ? '' : 'primary '}wide" onclick="detail(0)">返回查看或修改人數</button>`);
   const card = signupFlex(ev, n ? `「${state.family}」報名 ${n} 位 ✅` : `「${state.family}」不克參加`, `目前共 ${total} 位`);
   const err = same ? '' : await notify([card]);
   const pick = !same && !inChat() && liff.isApiAvailable('shareTargetPicker'); // 外部瀏覽器：讓本人自選群組發送
