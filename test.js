@@ -6,6 +6,8 @@ const assert = require('assert');
 const sheets = {}; // 綁定本程式的那一份試算表（所有群組共用）
 const fetched = [];
 let reads = 0; // 讀試算表次數：每次約 0.5～1 秒，是載入慢的主因
+// 真試算表的行為（2026-12-31 實測）：純文字格式擋不住「=」，照樣變成公式；開頭加單引號才是文字，讀回不含單引號
+const typed = x => typeof x !== 'string' ? x : x[0] === "'" ? x.slice(1) : x[0] === '=' ? '公式結果' : x;
 const fakeSheet = () => {
   const data = [];
   return {
@@ -16,7 +18,7 @@ const fakeSheet = () => {
       getValues: () => data.map(r => r.map(x => x && x.disp ? x.v : x)),
       getDisplayValues: () => (reads++, data).map(r => r.map(x => x && x.disp ? x.disp : String(x))),
     }),
-    getRange: row => ({ setNumberFormat() { return this; }, setValues: ([v]) => { data[row - 1] = v; } }),
+    getRange: row => ({ setNumberFormat() { return this; }, setValues: vs => vs.forEach((v, i) => { data[row - 1 + i] = v.map(typed); }) }),
     deleteRow: row => data.splice(row - 1, 1),
   };
 };
@@ -289,5 +291,40 @@ reads = 0; call('u1', 'load');
 assert.equal(reads, 5, '打開網頁只讀 groups、families、members、events、signups 各一次');
 reads = 0; call('u1', 'signup', { eventId: winter, count: 2 });
 assert.equal(reads, 6, '報名：groups＋鎖內 members、events、signups＋寫入後只重讀 families 與被改的 signups');
+
+// 任何輸入都不能變成公式：否則地點填「=members!B2」就會讀到別的群組的資料
+lineGroupName = '=groups!A2';
+hook([{ type: 'join', source: inGroup('GF'), replyToken: 'r' }]);
+call('=u', 'join', { family: '=1+1' }, 'GF');
+call('=u', 'create', { title: '=A1', date: '2027-03-20', place: '=members!B2', entries: [{ family: '=B1', count: 2 }] }, 'GF');
+say('#新活動\n=C1\n3/21 11:30\n=members!B3\n=D1*3', inGroup('GF', '=u'));
+let f = call('=u', 'load', {}, 'GF');
+assert.deepEqual([f.groupName, f.family, f.families], ['=groups!A2', '=1+1', ['=1+1', '=B1', '=D1']], '讀回與輸入相同，也還認得同一個人');
+assert.deepEqual(f.events.map(e => [e.title, e.place, e.replies[0].family]), [['=A1', '=members!B2', '=B1'], ['=C1', '=members!B3', '=D1']]);
+// 更新既有列（put）也要一樣，單引號開頭的字也不能被吃掉
+f = call('=u', 'edit', { eventId: f.events[0].id, title: "'引號", date: '2027-03-20', place: '=groups!A1' }, 'GF');
+assert.deepEqual([f.events[0].title, f.events[0].place, f.events[0].time], ["'引號", '=groups!A1', '']);
+
+// 帶入名單：寫入時會鎖住所有群組，所以讀表次數不能隨戶數增加，戶數也要有上限
+lineGroupName = '大家族';
+hook([{ type: 'join', source: inGroup('GB'), replyToken: 'r' }]);
+const homes = (n, p) => [...Array(n)].map((_, i) => ({ family: p + i, count: 1 }));
+const big = (n, p) => { reads = 0; const s = call('b1', 'create', { title: p, date: '2027-04-01', entries: homes(n, p) }, 'GB'); return [reads, s]; };
+const [one] = big(1, '一'), [fifty, full] = big(50, '滿');
+assert.equal(fifty, one, '50 戶與 1 戶讀表次數相同');
+assert.equal(full.events.find(e => e.title === '滿').total, 50);
+assert.equal(full.families.length, 51);
+const snap = () => JSON.stringify(['families', 'events', 'signups'].map(n => sheets[n].getDataRange().getValues()));
+let was = snap();
+assert.match(big(51, '爆')[1].error, /最多.*50 戶/);
+say('#新活動\n爆\n4/2\n' + homes(51, '聊').map(e => e.family + '*1').join('\n'), inGroup('GB', 'b1'));
+assert.match(lastReply(), /最多.*50 戶/, '群組裡也要說明原因，不能沒反應');
+assert.match(call('b1', 'create', { title: '壞', date: '2027-04-03', entries: [null] }, 'GB').error, /./);
+assert.equal(snap(), was, '被拒絕時什麼都不能寫入');
+assert.equal(call('b1', 'create', { title: '同', date: '2027-04-05', entries: Array(51).fill({ family: '滿1', count: 2 }) }, 'GB').events.at(-1).total, 2, '上限算的是戶數，同一戶重複 51 筆只算 1 戶');
+// 批次寫入後規則不變：已有的稱呼不重複新增，同一戶以最後一筆為準，人數不對的略過
+const mix = call('b1', 'create', { title: '混', date: '2027-04-04', entries: [{ family: '滿0', count: 1 }, { family: '新戶', count: 2 }, { family: ' 新戶 ', count: 3 }, { family: '錯', count: 99 }] }, 'GB');
+assert.deepEqual(mix.events.find(e => e.title === '混').replies, [{ family: '滿0', count: 1 }, { family: '新戶', count: 3 }]);
+assert.equal(mix.families.length, 52);
 
 console.log('全部通過 ✅');

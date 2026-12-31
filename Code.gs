@@ -45,6 +45,8 @@ function onLineEvent(ev) {
 }
 
 const MAX = 12; // 每戶每場人數上限（網頁按鈕 1–12）
+const MAX_ENTRIES = 50; // 一次最多帶入幾戶
+const TOO_MANY = '一次最多帶入 ' + MAX_ENTRIES + ' 戶，沒有建立活動。請減少名單後再試一次';
 const PRIVACY = 'https://memory140662.github.io/family-events/privacy.html';
 const CHAT_EXAMPLE = '#新活動\n慶生餐會\n日時：01/01 11:30\n場所：家中\n小明*1\n小花*3';
 
@@ -55,6 +57,7 @@ function chatEvent(g, userId, body) {
   const p = parseChain(body, Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd'));
   if (!p.title || !p.date) return '找不到活動' + (p.title ? '日期（例如 11/14）' : '名稱') + '，沒有建立。格式範例：\n' +
     CHAT_EXAMPLE + '\n\n或點這裡用網頁新增：\n' + link(g);
+  if (p.entries.length > MAX_ENTRIES) return TOO_MANY;
   return locked(() => { // 查重與建立在同一個鎖裡，同時貼兩次也只會建一場
     const dup = rows('events').find(r => r.groupId === g && r.title === p.title && r.date === p.date);
     if (dup) { // 重複貼同一則：不重複建，卡片顯示這場「實際」的報名，而不是這次貼的名單
@@ -169,15 +172,18 @@ function write(b) {
     rows('signups').filter(r => open.includes(r.eventId) && r.family === name).reverse().forEach(r => del('signups', r._row)); // 由下往上刪，列號才不會位移
     del('families', hit._row);
   } else if (b.action === 'create') {
-    const id = Utilities.getUuid().slice(0, 8);
-    add('events', Object.assign(eventFields(b), { id: id, groupId: b.g, createdBy: b.userId, createdAt: now }));
-    (b.entries || []).forEach(en => { // 從接龍帶入的報名，發起人已在畫面上確認過
+    const counts = new Map(); // 從接龍帶入的報名，發起人已在畫面上確認過；同一戶以最後一筆為準
+    (b.entries || []).forEach(en => {
       const family = String(en.family || '').trim().slice(0, 10);
       const count = Number(en.count);
-      if (!family || !(Number.isInteger(count) && count >= 0 && count <= MAX)) return;
-      addFamily(b.g, family);
-      upsert('signups', ['eventId', 'family'], { eventId: id, family: family, count: count, userId: b.userId, updatedAt: now });
+      if (family && Number.isInteger(count) && count >= 0 && count <= MAX) counts.set(family, count);
     });
+    if (counts.size > MAX_ENTRIES) throw new Error(TOO_MANY);
+    const id = Utilities.getUuid().slice(0, 8);
+    add('events', Object.assign(eventFields(b), { id: id, groupId: b.g, createdBy: b.userId, createdAt: now }));
+    const known = rows('families').filter(r => r.groupId === b.g).map(r => r.name);
+    add('families', [...counts.keys()].filter(f => !known.includes(f)).map(f => ({ groupId: b.g, name: f })));
+    add('signups', [...counts].map(([f, n]) => ({ eventId: id, family: f, count: n, userId: b.userId, updatedAt: now })));
     return id;
   } else if (b.action === 'edit') { // 只有建立者能改；報名不動，改期後大家不用重報
     const ev = rows('events').find(r => r.id === b.eventId && r.groupId === b.g);
@@ -317,11 +323,17 @@ function cell(shown, h) {
   return d ? d[1] + '-' + pad(d[2]) + '-' + pad(d[3]) : shown;
 }
 
+// 純文字格式擋不住「=」開頭的輸入（實測仍會變公式，可讀到別的群組資料）；前面加單引號才一定是文字，讀回時不含單引號
+function asText(v) { const s = String(v ?? ''); return s && "'" + s; }
+
 // 寫入前先把那一列設成純文字，避免試算表把日期、時間自動轉型
-function add(name, obj) {
+// objs 可以是一列或多列；多列一次寫完，不逐列讀寫
+function add(name, objs) {
+  const list = [].concat(objs);
+  if (!list.length) return;
   delete cache[name];
   const sh = table(name), n = TABLES[name].length;
-  sh.getRange(sh.getLastRow() + 1, 1, 1, n).setNumberFormat('@').setValues([TABLES[name].map(h => String(obj[h] ?? ''))]);
+  sh.getRange(sh.getLastRow() + 1, 1, list.length, n).setNumberFormat('@').setValues(list.map(o => TABLES[name].map(h => asText(o[h]))));
 }
 
 function upsert(name, keys, obj) {
@@ -335,7 +347,7 @@ function del(name, row) { table(name).deleteRow(row); delete cache[name]; }
 
 function put(name, row, obj) {
   delete cache[name];
-  table(name).getRange(row, 1, 1, TABLES[name].length).setNumberFormat('@').setValues([TABLES[name].map(h => String(obj[h] ?? ''))]);
+  table(name).getRange(row, 1, 1, TABLES[name].length).setNumberFormat('@').setValues([TABLES[name].map(h => asText(obj[h]))]);
 }
 
 function prop(k) { return PropertiesService.getScriptProperties().getProperty(k); }
