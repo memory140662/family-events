@@ -79,7 +79,7 @@ const _0x3c = _0x1f('==wYlhXZvMmSsNEexQDVXVVSNt0T3tmdFFWcrFzX3dWZWNVTRljb1gVckxW
 const app = document.getElementById('app');
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const show = html => { app.innerHTML = html; scrollTo(0, 0); };
-let g, me, state, entries = [], linkEvent, target; // target：連結指定的活動（?e=），打開後直接進該活動
+let g, state, entries = [], linkEvent, target; // target：連結指定的活動（?e=），打開後直接進該活動
 
 main();
 
@@ -89,7 +89,6 @@ async function main() {
     if (!liff.isLoggedIn()) return liff.login({ redirectUri: location.href });
     const q = new URLSearchParams(location.search);
     g = q.get('g'); target = linkEvent = q.get('e');
-    me = await liff.getProfile();
     await call('load');
     home();
     if (!state.guest) post('syncName').then(r => { // 背景同步群組名稱（LINE 改名不會通知 Bot），不拖慢載入；列表標題還是舊名就順手換掉
@@ -126,8 +125,7 @@ function blocked(e) {
 }
 
 async function post(action, data = {}) {
-  // userId 只給還沒更新的後端用，新後端只看 token；後端部署完成後可移除
-  const res = await (await fetch(_0x3c, { method: 'POST', body: JSON.stringify({ action, g, e: linkEvent, token: liff.getAccessToken(), userId: me.userId, ...data }) })).json();
+  const res = await (await fetch(_0x3c, { method: 'POST', body: JSON.stringify({ action, g, e: linkEvent, token: liff.getAccessToken(), ...data }) })).json();
   if (res.error) throw Object.assign(new Error(res.error), { code: res.code });
   return res;
 }

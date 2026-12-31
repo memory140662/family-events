@@ -23,13 +23,29 @@ const fakeSheet = () => {
   };
 };
 let lineGroupName = '江家群組'; // LINE 上目前的群組名稱
+const memo = new Map(), outsiders = new Set(); // 快取；outsiders：LINE 說不在群組的人（群組＋userId）
+let lineDown = false, asked = 0;
 let uuid = 0, clock = '2026-11-01T12:00';
 const ctx = {
   SpreadsheetApp: { getActive: () => ({ getSheetByName: n => sheets[n], insertSheet: n => (sheets[n] = fakeSheet()) }) },
   PropertiesService: { getScriptProperties: () => ({ getProperty: k => ({ HOOK_KEY: 'k', LIFF_ID: 'L', CHANNEL_TOKEN: 't' })[k] }) },
   LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
-  Utilities: { formatDate: (d, tz, f) => f.includes('HH') ? clock : clock.slice(0, 10), getUuid: () => 'ev' + ++uuid + '-xxxxxxx' }, // 「今天」固定為 2026-11-01
-  UrlFetchApp: { fetch: (url, opt) => { fetched.push({ url, opt }); return { getContentText: () => JSON.stringify({ groupName: lineGroupName }) }; } },
+  Utilities: { formatDate: (d, tz, f) => f.includes('HH') ? clock : clock.slice(0, 10), getUuid: () => 'ev' + ++uuid + '-xxxxxxx',
+    DigestAlgorithm: {}, computeDigest: (_, t) => t, base64Encode: t => 'h:' + t }, // 「今天」固定為 2026-11-01
+  UrlFetchApp: { fetch: (url, opt) => {
+    const res = (code, body) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
+    if (/verify|profile|\/member\//.test(url)) { // 身分查詢：token「tok-甲」代表使用者甲本人
+      asked++;
+      if (lineDown) return res(500, {});
+      const token = url.includes('verify') ? decodeURIComponent(url.split('access_token=')[1]) : opt.headers.Authorization.slice(7);
+      if (url.includes('verify')) return token.startsWith('tok-') ? res(200, { client_id: 'L', expires_in: 9 }) : token.startsWith('other-') ? res(200, { client_id: 'X', expires_in: 9 }) : res(400, {});
+      if (url.includes('profile')) return res(200, { userId: token.slice(4) });
+      const [, g, u] = url.match(/group\/(.+)\/member\/(.+)/);
+      return outsiders.has(g + u) ? res(404, {}) : res(200, { userId: u });
+    }
+    fetched.push({ url, opt }); return res(200, { groupName: lineGroupName });
+  } },
+  CacheService: { getScriptCache: () => ({ get: k => memo.get(k) ?? null, put: (k, v) => memo.set(k, v) }) },
   ContentService: { MimeType: { JSON: 'json' }, createTextOutput: s => ({ s, setMimeType() { return this; } }) },
 };
 vm.createContext(ctx);
@@ -37,7 +53,7 @@ vm.runInContext(fs.readFileSync(__dirname + '/Code.gs', 'utf8'), ctx);
 
 const hook = (events, key = 'k') => ctx.doPost({ parameter: { hook: key }, postData: { contents: JSON.stringify({ events }) } });
 const call = (userId, action, data = {}, g = 'G1') =>
-  JSON.parse(ctx.doPost({ parameter: {}, postData: { contents: JSON.stringify({ g, userId, action, ...data }) } }).s);
+  JSON.parse(ctx.doPost({ parameter: {}, postData: { contents: JSON.stringify({ g, token: 'tok-' + userId, userId: '自報的不算', action, ...data }) } }).s);
 
 const say = (text, src) => hook([{ type: 'message', source: src, replyToken: 'r', message: { type: 'text', text } }]);
 const lastReply = () => JSON.parse(fetched.at(-1).opt.payload).messages[0].text;
@@ -314,7 +330,7 @@ const [one] = big(1, '一'), [fifty, full] = big(50, '滿');
 assert.equal(fifty, one, '50 戶與 1 戶讀表次數相同');
 assert.equal(full.events.find(e => e.title === '滿').total, 50);
 assert.equal(full.families.length, 51);
-const snap = () => JSON.stringify(['families', 'events', 'signups'].map(n => sheets[n].getDataRange().getValues()));
+const snap = () => JSON.stringify(['families', 'members', 'events', 'signups'].map(n => sheets[n].getDataRange().getValues()));
 let was = snap();
 assert.match(big(51, '爆')[1].error, /最多.*50 戶/);
 say('#新活動\n爆\n4/2\n' + homes(51, '聊').map(e => e.family + '*1').join('\n'), inGroup('GB', 'b1'));
@@ -326,5 +342,59 @@ assert.equal(call('b1', 'create', { title: '同', date: '2027-04-05', entries: A
 const mix = call('b1', 'create', { title: '混', date: '2027-04-04', entries: [{ family: '滿0', count: 1 }, { family: '新戶', count: 2 }, { family: ' 新戶 ', count: 3 }, { family: '錯', count: 99 }] }, 'GB');
 assert.deepEqual(mix.events.find(e => e.title === '混').replies, [{ family: '滿0', count: 1 }, { family: '新戶', count: 3 }]);
 assert.equal(mix.families.length, 52);
+
+// 身分：只信 LINE 驗證過的 token。群組連結會被分享出去，光有連結不能冒充別人
+lineGroupName = '身分';
+hook([{ type: 'join', source: inGroup('GI'), replyToken: 'r' }]);
+call('媽', 'join', { family: '江' }, 'GI');
+const evA = call('媽', 'create', { title: 'A', date: '2027-05-01', entries: [{ family: '江', count: 3 }] }, 'GI').created;
+const evB = call('媽', 'create', { title: 'B', date: '2027-05-02', place: '住家地址' }, 'GI').created;
+for (const token of ['假的', 'other-媽', '', undefined]) {
+  const bad = call('x', 'edit', { token, userId: '媽', eventId: evA, title: '駭', date: '2027-05-01' }, 'GI');
+  assert.deepEqual([bad.code, bad.events], ['login', undefined], '過期、別的服務的、沒帶 token 都不放行，自報建立者也沒用');
+}
+asked = 0; call('媽', 'load', {}, 'GI'); assert.equal(asked, 0, '身分有快取，不是每次操作都多等 LINE');
+
+// 外人（收到分享的好友）：只看得到、只能報名被分享的那一場
+outsiders.add('GI友');
+const ask = (action, data = {}, e = evA, u = '友') => call(u, action, { e, ...data }, 'GI');
+let o = ask('load');
+assert.deepEqual([o.guest, o.family, o.events.map(e => e.title), o.past, o.families, o.unclaimed, o.groupName], [true, null, ['A'], [], [], [], '']);
+assert.deepEqual(o.events[0].pending, [], '不能從「尚未回覆」看到其他人的稱呼');
+assert.doesNotMatch(JSON.stringify(o), /住家地址/);
+assert.equal(ask('load', {}, '').code, 'members', '只有群組連結什麼都看不到');
+assert.equal(ask('load', {}, '亂猜').code, 'gone');
+assert.equal(ask('join', { family: '江' }).code, 'taken', '不能選別人的稱呼');
+assert.match(ask('signup', { count: 0 }).error, /稱呼/);
+assert.equal(ask('join', { family: '小美' }).family, '小美');
+o = ask('signup', { count: 2, eventId: evB }); // 就算指定別場，也只會報到被分享的那場
+assert.deepEqual(o.events[0].replies, [{ family: '江', count: 3 }, { family: '小美', count: 2 }]);
+assert.deepEqual(call('媽', 'load', {}, 'GI').events[1].replies, []);
+was = snap();
+for (const [a, d] of [['create', { title: 'x', date: '2027-05-03' }], ['edit', { eventId: evA, title: 'x', date: '2027-05-01' }], ['rename', { family: 'x' }],
+  ['drop', { family: '小美' }], ['syncName', {}], ['parse', { text: 'x' }], ['join', { family: '第二個' }], ['join', { family: '江' }]]) assert.ok(ask(a, d).error, a);
+assert.equal(snap(), was, '外人的其他動作都不能改到資料');
+
+// 同一個人之後收到同群組另一場的分享：沿用原本的稱呼，直接報名
+assert.deepEqual([ask('load', {}, evB).family, ask('signup', { count: 1 }, evB).events[0].replies], ['小美', [{ family: '小美', count: 1 }]]);
+// 稱呼若被群組成員也選用，就不再算外人自己的，要重新取名，免得改到別人的報名
+call('姨', 'join', { family: '小美' }, 'GI'); assert.equal(ask('load', {}, evB).family, null);
+call('姨', 'join', { family: '姨' }, 'GI'); assert.equal(ask('load', {}, evB).family, '小美');
+
+// 退群的人：快取過期後就是外人，且不能再用全家共用的舊稱呼改報名
+call('爸', 'join', { family: '江' }, 'GI');
+outsiders.add('GI爸'); memo.clear();
+assert.equal(call('爸', 'load', {}, 'GI').code, 'members');
+assert.equal(ask('load', {}, evA, '爸').family, null);
+assert.ok(ask('signup', { count: 0 }, evA, '爸').error);
+assert.equal(call('媽', 'load', {}, 'GI').events[0].replies[0].count, 3);
+
+// LINE 查不到就擋下，不可當成成員放行；恢復後正常
+memo.clear(); lineDown = true;
+o = call('媽', 'load', {}, 'GI'); assert.deepEqual([o.code, o.events], ['retry', undefined]);
+lineDown = false; assert.equal(call('媽', 'load', {}, 'GI').family, '江');
+// 已結束的活動，外人不能再看
+const nowWas = clock; clock = '2027-05-01T23:00'; ask('load'); clock = '2027-05-02T00:00';
+assert.equal(ask('load').code, 'gone'); clock = nowWas;
 
 console.log('全部通過 ✅');

@@ -123,8 +123,9 @@ function groupName(g) {
 function api(b) {
   const group = rows('groups').find(r => r.groupId === b.g);
   if (!group) throw Object.assign(new Error('這個群組還沒登記'), { code: 'unbound' }); // 前端依 code 顯示專用說明
-  if (!b.userId) throw new Error('無法取得 LINE 身分，請從 LINE 裡打開');
+  b.userId = whoami(b.token); // 只信 LINE 驗證過的身分，前端自報的一律覆蓋
   const now = Utilities.formatDate(new Date(), 'Asia/Taipei', "yyyy-MM-dd'T'HH:mm"), today = now.slice(0, 10);
+  if (!inGroup(b.g, b.userId)) return guest(b, now);
   if (b.action === 'parse') return parseChain(b.text, today); // 只解析、不寫入，讓發起人先確認
   if (b.action === 'syncName') { // 前端畫面出來後在背景呼叫，不拖慢載入；LINE 改群組名稱不會通知 Bot，只能自己查
     const name = groupName(b.g);
@@ -140,6 +141,74 @@ function api(b) {
            unclaimed: families.filter(f => !members.some(r => r.family === f)), // 可刪的稱呼：沒有人選用
            events: summarize(events, rows('signups'), families, now, b.userId),
            past: summarize(events, rows('signups'), families, now, b.userId, true) };
+}
+
+function fail(code, msg) { return Object.assign(new Error(msg), { code: code }); }
+const RETRY = '暫時無法向 LINE 確認身分，請稍候再試一次';
+
+// 由 LINE 確認 access token 是發給本服務的，再換成 userId。查不到就擋下，不可放行
+function whoami(token) {
+  const relogin = () => fail('login', '登入已過期，請關閉後從 LINE 重新開啟連結');
+  if (!token) throw relogin();
+  const store = CacheService.getScriptCache();
+  const key = 'u' + Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(token))); // 不存 token 本身
+  const known = store.get(key);
+  if (known) return known;
+  const check = lineGet('https://api.line.me/oauth2/v2.1/verify?access_token=' + encodeURIComponent(token));
+  if (check.code === 400 || check.code === 401) throw relogin();
+  if (check.code !== 200) throw fail('retry', RETRY);
+  if (String(check.body.client_id) !== prop('LIFF_ID').split('-')[0]) throw relogin(); // 別的服務拿到的 token 不算數
+  const profile = lineGet('https://api.line.me/v2/profile', token);
+  if (profile.code === 401) throw relogin();
+  if (profile.code !== 200 || !profile.body.userId) throw fail('retry', RETRY);
+  store.put(key, profile.body.userId, 600);
+  return profile.body.userId;
+}
+
+// 是不是群組成員由 LINE 說了算（members 表裡的人可能已經退群）；退群後最多 10 分鐘失效
+function inGroup(g, userId) {
+  const store = CacheService.getScriptCache(), key = 'm' + g + userId;
+  const known = store.get(key);
+  if (known) return known === 'y';
+  const res = lineGet('https://api.line.me/v2/bot/group/' + g + '/member/' + userId, prop('CHANNEL_TOKEN'));
+  if (res.code !== 200 && res.code !== 404) throw fail('retry', RETRY);
+  store.put(key, res.code === 200 ? 'y' : 'n', res.code === 200 ? 600 : 60);
+  return res.code === 200;
+}
+
+function lineGet(url, token) {
+  try {
+    const res = UrlFetchApp.fetch(url, { headers: token ? { Authorization: 'Bearer ' + token } : {}, muteHttpExceptions: true });
+    return { code: res.getResponseCode(), body: JSON.parse(res.getContentText()) };
+  } catch (e) { return { code: 0 }; }
+}
+
+// 收到分享的人（不在群組）：只能看到並報名連結指定的那一場（b.e），只能用自己新取的稱呼
+function guest(b, now) {
+  if (!b.e) throw fail('members', '這個連結僅供群組成員使用');
+  const find = () => {
+    const ev = rows('events').find(r => r.id === b.e && r.groupId === b.g);
+    if (!ev || ended(ev, now)) throw fail('gone', '這場活動可能已經結束，或連結已失效');
+    return ev;
+  };
+  const mine = () => { // 稱呼還有別人在用（例如退群的人留下的舊稱呼）就不算自己的，免得改到別戶
+    const all = rows('members').filter(r => r.groupId === b.g), me = all.find(r => r.userId === b.userId);
+    return me && all.filter(r => r.family === me.family).length === 1 ? me.family : null;
+  };
+  find();
+  if (b.action === 'join') locked(() => {
+    if (mine()) throw new Error('您已經有稱呼了');
+    const name = String(b.family || '').trim().slice(0, 10);
+    if (rows('families').some(r => r.groupId === b.g && r.name === name)) throw fail('taken', '這個稱呼已經有人使用了，請換一個（例如加上姓氏，如「王小美」）。');
+    write({ action: 'join', g: b.g, userId: b.userId, family: name });
+  });
+  else if (b.action === 'signup') locked(() => {
+    if (!mine()) throw new Error('請先輸入您的稱呼');
+    write({ action: 'signup', g: b.g, userId: b.userId, eventId: b.e, count: b.count });
+  });
+  else if (b.action !== 'load') throw fail('members', '只有群組成員可以這樣做');
+  const events = summarize([find()], rows('signups'), [], now, null);
+  return { guest: true, groupName: '', families: [], family: mine(), unclaimed: [], events: events, past: [] };
 }
 
 function write(b) {
@@ -179,7 +248,7 @@ function write(b) {
       if (family && Number.isInteger(count) && count >= 0 && count <= MAX) counts.set(family, count);
     });
     if (counts.size > MAX_ENTRIES) throw new Error(TOO_MANY);
-    const id = Utilities.getUuid().slice(0, 8);
+    const id = Utilities.getUuid(); // 用完整長度：外人憑這個代碼看活動，不能猜得到
     add('events', Object.assign(eventFields(b), { id: id, groupId: b.g, createdBy: b.userId, createdAt: now }));
     const known = rows('families').filter(r => r.groupId === b.g).map(r => r.name);
     add('families', [...counts.keys()].filter(f => !known.includes(f)).map(f => ({ groupId: b.g, name: f })));
